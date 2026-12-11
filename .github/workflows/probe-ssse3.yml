@@ -1,0 +1,176 @@
+name: probe-ssse3
+on:
+  push:
+    branches: [probe-ssse3]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  SSSE3_RE: '\b(pshufb|pmaddubsw|palignr|phaddw|phaddd|phaddsw|phsubw|phsubd|phsubsw|pabsb|pabsw|pabsd|psignb|psignw|psignd|pmulhrsw)\b'
+jobs:
+  release-linux:
+    name: v1.126.2 koboldcpp-linux-x64-oldpc
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-user libvulkan1 binutils >/dev/null
+          qemu-x86_64 --version | sed -n 1p
+          qemu-x86_64 -cpu help | grep -wE 'phenom|core2duo'
+          grep -m1 'model name' /proc/cpuinfo
+      - name: Download and unpack the release binary
+        run: |
+          curl -fsSL -o kcpp https://github.com/LostRuins/koboldcpp/releases/download/v1.126.2/koboldcpp-linux-x64-oldpc
+          sha256sum kcpp
+          chmod +x kcpp
+          ./kcpp --unpack "$PWD/unpacked" > unpack.log 2>&1 || { tail -30 unpack.log; exit 1; }
+          tail -3 unpack.log
+          D=$(dirname "$(find "$PWD/unpacked" -name koboldcpp_failsafe.so -print -quit)")
+          echo "D=$D" >> "$GITHUB_ENV"
+          echo "libraries in $D"
+          ls -la "$D" | grep -E 'koboldcpp_.*\.so'
+      - name: SSSE3-only instructions per library
+        run: |
+          cd "$D"
+          for f in koboldcpp_failsafe.so koboldcpp_vulkan_failsafe.so koboldcpp_noavx2.so koboldcpp_vulkan_noavx2.so koboldcpp_common.so; do
+            [ -f "$f" ] || { echo "$f: missing"; continue; }
+            n=$(objdump -d --no-show-raw-insn "$f" | grep -cE "$SSSE3_RE" || true)
+            echo "$f ssse3_insns=$n"
+          done
+          echo "--- SSSE3 instructions inside ggml_vec_dot_q4_0_q8_0"
+          for f in koboldcpp_failsafe.so koboldcpp_vulkan_failsafe.so; do
+            n=$(objdump -d --no-show-raw-insn --disassemble=ggml_vec_dot_q4_0_q8_0 "$f" | grep -cE "$SSSE3_RE" || true)
+            echo "$f ggml_vec_dot_q4_0_q8_0 ssse3_insns=$n"
+          done
+          echo "--- first SSSE3 instruction in koboldcpp_vulkan_failsafe.so ggml_vec_dot_q4_0_q8_0"
+          objdump -d --no-show-raw-insn --disassemble=ggml_vec_dot_q4_0_q8_0 koboldcpp_vulkan_failsafe.so | grep -m1 -E "$SSSE3_RE" || true
+      - name: Harness
+        run: |
+          cat > dot.py <<'PYEOF'
+          import ctypes, os, struct, sys
+          path = os.path.abspath(sys.argv[1])
+          lib = ctypes.CDLL(path, mode=ctypes.RTLD_GLOBAL)
+          print("loaded", os.path.basename(path), flush=True)
+          init = getattr(lib, "ggml_cpu_init", None)
+          if init is not None:
+              init.restype = None
+              init()
+          f = lib.ggml_vec_dot_q4_0_q8_0
+          f.restype = None
+          f.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_float), ctypes.c_size_t, ctypes.c_void_p,
+                        ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+          n = 256
+          nb = n // 32
+          x = b"".join(struct.pack("<H", 0x3C00) + bytes(((i * 7 + j * 3) & 0xFF) for j in range(16)) for i in range(nb))
+          y = b"".join(struct.pack("<H", 0x3C00) + bytes(((i * 5 + j) % 100) for j in range(32)) for i in range(nb))
+          xb = ctypes.create_string_buffer(x, len(x))
+          yb = ctypes.create_string_buffer(y, len(y))
+          s = ctypes.c_float(0.0)
+          f(n, ctypes.byref(s), 0, xb, 0, yb, 0, 1)
+          print("ggml_vec_dot_q4_0_q8_0 =", s.value, flush=True)
+          PYEOF
+          for f in koboldcpp_failsafe.so koboldcpp_vulkan_failsafe.so; do
+            echo "== $f"; ldd "$D/$f" | grep -E 'not found|vulkan|koboldcpp' || true
+            for cpu in host phenom core2duo; do
+              for attempt in 1 2; do
+                set +e
+                if [ "$cpu" = host ]; then python3 dot.py "$D/$f" > out.txt 2>&1; else qemu-x86_64 -cpu "$cpu" /usr/bin/python3 dot.py "$D/$f" > out.txt 2>&1; fi
+                rc=$?
+                set -e
+                echo "lib=$f cpu=$cpu attempt=$attempt rc=$rc :: $(tr '\n' ' ' < out.txt | cut -c1-200)"
+              done
+            done
+          done
+
+  release-windows:
+    name: v1.126.2 koboldcpp-oldpc.exe DLLs
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - name: Download and extract the release exe
+        run: |
+          pip install -q pyinstxtractor-ng
+          curl -fsSL -o kcpp.exe https://github.com/LostRuins/koboldcpp/releases/download/v1.126.2/koboldcpp-oldpc.exe
+          sha256sum kcpp.exe
+          pyinstxtractor-ng kcpp.exe > x.log 2>&1 || { tail -20 x.log; exit 1; }
+          ls kcpp.exe_extracted | grep -iE 'koboldcpp_.*\.dll'
+      - name: SSSE3-only instructions per DLL
+        run: |
+          cd kcpp.exe_extracted
+          for f in koboldcpp_failsafe.dll koboldcpp_vulkan_failsafe.dll koboldcpp_noavx2.dll koboldcpp_vulkan_noavx2.dll koboldcpp_common.dll; do
+            [ -f "$f" ] || { echo "$f: missing"; continue; }
+            n=$(objdump -d --no-show-raw-insn "$f" | grep -cE "$SSSE3_RE" || true)
+            echo "$f ssse3_insns=$n"
+          done
+
+  build:
+    name: build koboldcpp_vulkan_failsafe (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: base aaa32405e
+            ref: aaa32405e019d465d94c09d2beff848b10800385
+          - name: patched 5af2233e
+            ref: 5af2233e590e912c2fd2175b0b9931d47183b86e
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: glaziermag/koboldcpp
+          ref: ${{ matrix.ref }}
+      - name: Dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libvulkan-dev qemu-user binutils >/dev/null
+          gcc --version | sed -n 1p
+      - name: Objects and flags the target uses
+        run: |
+          make -n LLAMA_VULKAN=1 LLAMA_PORTABLE=1 LLAMA_NOAVX2=1 -o koboldcpp_common koboldcpp_vulkan_failsafe 2>/dev/null \
+            | grep -E -- '-o (ggml_v4_vulkan_failsafe|ggml-quants_(failsafe|noavx1)|kcpp-quantmapper_(failsafe|noavx1)|kcpp-repackmapper_(failsafe|noavx1)|sgemm_(failsafe|noavx1))\.o' || true
+      - name: Build
+        run: |
+          set +e
+          ( time make -j"$(nproc)" LLAMA_VULKAN=1 LLAMA_PORTABLE=1 LLAMA_NOAVX2=1 -o koboldcpp_common koboldcpp_vulkan_failsafe ) > build.log 2>&1
+          rc=$?
+          set -e
+          tail -5 build.log
+          [ $rc -eq 0 ] || { grep -nE 'error|Error' build.log | head -20; exit $rc; }
+          ls -la koboldcpp_vulkan_failsafe.so koboldcpp_vulkan_noext_shaders.so
+      - name: SSSE3 count and harness
+        run: |
+          n=$(objdump -d --no-show-raw-insn koboldcpp_vulkan_failsafe.so | grep -cE "$SSSE3_RE" || true)
+          echo "koboldcpp_vulkan_failsafe.so ssse3_insns=$n"
+          cat > dot.py <<'PYEOF'
+          import ctypes, os, struct, sys
+          path = os.path.abspath(sys.argv[1])
+          lib = ctypes.CDLL(path, mode=ctypes.RTLD_GLOBAL)
+          print("loaded", os.path.basename(path), flush=True)
+          init = getattr(lib, "ggml_cpu_init", None)
+          if init is not None:
+              init.restype = None
+              init()
+          f = lib.ggml_vec_dot_q4_0_q8_0
+          f.restype = None
+          f.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_float), ctypes.c_size_t, ctypes.c_void_p,
+                        ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+          n = 256
+          nb = n // 32
+          x = b"".join(struct.pack("<H", 0x3C00) + bytes(((i * 7 + j * 3) & 0xFF) for j in range(16)) for i in range(nb))
+          y = b"".join(struct.pack("<H", 0x3C00) + bytes(((i * 5 + j) % 100) for j in range(32)) for i in range(nb))
+          xb = ctypes.create_string_buffer(x, len(x))
+          yb = ctypes.create_string_buffer(y, len(y))
+          s = ctypes.c_float(0.0)
+          f(n, ctypes.byref(s), 0, xb, 0, yb, 0, 1)
+          print("ggml_vec_dot_q4_0_q8_0 =", s.value, flush=True)
+          PYEOF
+          for cpu in host phenom core2duo; do
+            for attempt in 1 2; do
+              set +e
+              if [ "$cpu" = host ]; then python3 dot.py ./koboldcpp_vulkan_failsafe.so > out.txt 2>&1; else qemu-x86_64 -cpu "$cpu" /usr/bin/python3 dot.py ./koboldcpp_vulkan_failsafe.so > out.txt 2>&1; fi
+              rc=$?
+              set -e
+              echo "lib=koboldcpp_vulkan_failsafe.so cpu=$cpu attempt=$attempt rc=$rc :: $(tr '\n' ' ' < out.txt | cut -c1-200)"
+            done
+          done
